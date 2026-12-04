@@ -7,6 +7,8 @@ const escpos = require('./lib/escpos');
 const { createUpdater } = require('./lib/updater');
 const { createAgent } = require('./lib/agent-core');
 const { isAllowedUrl, isAllowedOrigin, validatePrint, validateNetPost } = require('./lib/guard');
+const zoom = require('./lib/zoom');
+const { shareFile } = require('./lib/sharefile');
 
 const DEV = process.env.MIQDAR_DEV === '1';
 const EXTRA = (process.env.MIQDAR_HOSTS || '').split(',').map(s => s.trim()).filter(Boolean);
@@ -26,9 +28,14 @@ app.on('second-instance', () => { try { if (win && !win.isDestroyed()) { if (win
 const senderOk = e => { try { return isAllowedOrigin(new URL(e.senderFrame.url).origin, OPTS) && e.senderFrame === e.sender.mainFrame; } catch (_) { return false; } };
 const deny = () => { const e = new Error('origin not allowed'); e.code = 'ORIGIN'; throw e; };
 
+// «عرض» zoom (docs/UI-SCALE.md): small / scaled Windows screens made the app look huge — Ctrl+= / Ctrl+− / Ctrl+0 + the View menu, saved in the config and re-applied on every load
+function setZoom(f) { f = zoom.clamp(f); writeCfg({ zoom: f }); if (win && !win.isDestroyed()) win.webContents.setZoomFactor(f); return f; }
+const zoomStep = dir => setZoom(zoom.next(win && !win.isDestroyed() ? win.webContents.getZoomFactor() : (readCfg().zoom || 1), dir));
 function createWindow() {
   win = new BrowserWindow({ width: 1280, height: 800, show: false, autoHideMenuBar: true, icon: ICON, fullscreen: !!readCfg().fullscreen,
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true } });
+  win.webContents.on('did-finish-load', () => { try { const f = zoom.clamp(readCfg().zoom || 1); if (win && !win.isDestroyed() && Math.abs(win.webContents.getZoomFactor() - f) > 0.001) win.webContents.setZoomFactor(f); } catch (_) {} });
+  win.webContents.on('before-input-event', (ev, input) => { const zd = zoom.keyDir(input); if (zd !== null) { ev.preventDefault(); zoomStep(zd); } });   // handled here (not only by the menu): works with the menu bar hidden and whatever the keyboard layout reports
   win.webContents.on('before-input-event', (ev, input) => { if ((input.control || input.meta) && !input.alt && String(input.key).toLowerCase() === 'p' && input.type === 'keyDown') { ev.preventDefault(); printCurrentPage(win.webContents, {}).then(r => { if (!r.ok && win && !win.isDestroyed()) win.webContents.executeJavaScript('window.dispatchEvent(new CustomEvent("miqdar-print-error",{detail:' + JSON.stringify(String(r.error || '')) + '}))').catch(() => {}); }); } });   // Ctrl/Cmd+P → silent path, no dialog
   win.once('ready-to-show', () => { if (win && !win.isDestroyed()) win.show(); });
   win.on('closed', () => { win = null; });
@@ -48,12 +55,18 @@ function buildMenu() {
     { label: 'تشغيل مع ويندوز (وكيل الطباعة بالخلفية)', type: 'checkbox', checked: !!c.autostart, click: i => { writeCfg({ autostart: i.checked }); app.setLoginItemSettings({ openAtLogin: i.checked, args: ['--agent'] }); } },
     { label: 'إعادة تحميل', accelerator: 'CmdOrCtrl+R', click: () => win && !win.isDestroyed() && win.reload() },
     { type: 'separator' }, { role: 'quit', label: 'خروج' } ] },
-    { label: 'تحرير', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] }]));   // Edit menu: copy/paste shortcuts need it on macOS
+    { label: 'تحرير', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
+    { label: 'عرض', submenu: [   // zoomIn / zoomOut / resetZoom, but through setZoom so the size is saved (the keys themselves are caught in before-input-event)
+      { label: 'تكبير', accelerator: 'CmdOrCtrl+=', click: () => zoomStep(1) },
+      { label: 'تصغير', accelerator: 'CmdOrCtrl+-', click: () => zoomStep(-1) },
+      { label: 'الحجم الطبيعي (100%)', accelerator: 'CmdOrCtrl+0', click: () => zoomStep(0) },
+      { type: 'separator' }, { label: 'تكبير (Ctrl+Shift+=)', accelerator: 'CmdOrCtrl+Plus', click: () => zoomStep(1) }] }]));   // Edit menu: copy/paste shortcuts need it on macOS
 }
 
 // ---- IPC (every handler re-checks the calling frame's origin) ----
 ipcMain.handle('miqdar:update', e => { if (!senderOk(e)) deny(); return updater ? updater.state() : { status: 'off', version: null, error: '' }; });
 ipcMain.handle('miqdar:restart', e => { if (!senderOk(e)) deny(); return updater ? updater.restart() : false; });
+ipcMain.handle('miqdar:shareFile', async (e, raw) => { if (!senderOk(e)) deny(); return shareFile(raw, { dir: path.join(os.tmpdir(), 'miqdar-share'), platform: process.platform, run: (cmd, args) => new Promise((res, rej) => execFile(cmd, args, { timeout: 15000, windowsHide: true }, err => err ? rej(err) : res())) }); });
 ipcMain.on('miqdar:version', e => { e.returnValue = senderOk(e) ? app.getVersion() : ''; });
 let hostWin = null;
 const anyWc = () => { if (win && !win.isDestroyed()) return win.webContents; if (!hostWin || hostWin.isDestroyed()) hostWin = new BrowserWindow({ show: false, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } }); return hostWin.webContents; };   // background (tray-only) mode has no main window
