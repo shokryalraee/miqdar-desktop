@@ -23,7 +23,20 @@ env:
   APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
   APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
 jobs:
+  prep:
+    # create the tag + empty Release ONCE before the two builders start: both used to create it at the same moment and the loser got
+    # «422 Published releases must have a valid tag» (v1.2.3 / v1.2.4 shipped without the mac files)
+    if: ${{ inputs.version != '' }}
+    runs-on: ubuntu-latest
+    env: { GH_TOKEN: '${{ secrets.GITHUB_TOKEN }}', V: '${{ inputs.version }}' }
+    steps:
+      - name: Create the Release if it does not exist yet
+        run: |
+          echo "$V" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "version must look like 1.2.3"; exit 1; }
+          gh release view "v$V" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create "v$V" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v$V" --notes "Miqdar desktop v$V"
   build:
+    needs: prep
+    if: ${{ !cancelled() && (needs.prep.result == 'success' || needs.prep.result == 'skipped') }}
     strategy:
       fail-fast: false
       matrix:
