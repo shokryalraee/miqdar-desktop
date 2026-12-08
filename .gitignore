@@ -1,3 +1,4 @@
 node_modules/
 dist/
 dev-app-update.yml
+.claude/settings.local.json
